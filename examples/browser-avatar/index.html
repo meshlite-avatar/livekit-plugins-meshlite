@@ -38,6 +38,27 @@
   const say = (text) => { $("status").textContent = text; };
   let avatar = null, room = null, link = null, ending = false;
 
+  // The agent creates the MeshLite session and hands it to this visitor only, over a
+  // LiveKit RPC. The SDK calls this again whenever it needs a fresh session.
+  async function sessionTokenFromAgent() {
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const agent = room && [...room.remoteParticipants.values()].find((p) => p.isAgent);
+      if (agent) {
+        try {
+          const reply = await room.localParticipant.performRpc({
+            destinationIdentity: agent.identity, method: "meshlite.session_token", payload: "{}",
+          });
+          return JSON.parse(reply).sessionToken;
+        } catch (error) {
+          // 1400/1401: the agent is not ready yet; 2002: it is already creating one.
+          if (![1400, 1401, 2002].includes(error.code)) throw error;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    throw new Error("The agent did not hand over the MeshLite session.");
+  }
+
   async function start() {
     $("start").disabled = true;
     say("Connecting…");
@@ -50,7 +71,7 @@
         container: "#avatar",
         avatar: s.avatar,
         publishableKey: s.publishableKey,
-        sessionToken: s.sessionToken,
+        sessionToken: sessionTokenFromAgent,
         audio: "livekit",
       });
 

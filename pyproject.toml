@@ -5,11 +5,11 @@ build-backend = "hatchling.build"
 [project]
 name = "livekit-plugins-meshlite"
 dynamic = ["version"]
-description = "MeshLite avatar for LiveKit Agents: the agent voice drives a lip-synced avatar drawn on the user's own device"
+description = "MeshLite avatar for LiveKit Agents: the agent starts a lip-synced avatar drawn on the user's own device"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 authors = [{ name = "MeshLite" }]
 keywords = ["livekit", "agents", "avatar", "meshlite", "webrtc", "realtime", "lip-sync"]
 classifiers = [
@@ -21,7 +21,7 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
     "Typing :: Typed",
 ]
-dependencies = ["livekit-agents>=1.0.0,<2"]
+dependencies = ["livekit-agents>=1.7.0,<2", "aiohttp>=3.9"]
 
 [project.optional-dependencies]
 test = ["pytest>=8", "pytest-asyncio>=0.23"]

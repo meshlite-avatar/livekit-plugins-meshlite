@@ -6,9 +6,15 @@ voice (or realtime model); MeshLite only renders the face, on the visitor's own 
 or computer.
 
 ```
-your agent (Python)  --lk.audio_stream-->  visitor page (livekit-client)  -->  MeshLite avatar (face + lips)
+your agent (Python)  --POST /api/v1/client-sessions (secret key)-->  MeshLite
+                     --meshlite.session_token RPC (visitor only)-->  visitor page (livekit-client)
+                     --lk.audio_stream-->                            visitor page  -->  MeshLite avatar (face + lips)
                      <--playback RPCs----
 ```
+
+- The agent starts the avatar: `meshlite.AvatarSession(api_key=...)` creates the MeshLite
+  session with your secret key and hands its short, single-use token to the visitor page.
+  Your web server only issues the LiveKit participant token.
 
 - No video server, no GPU, no extra participant in the room: the agent sends its voice to
   the visitor page over the LiveKit data channel, using the LiveKit Agents avatar
@@ -24,7 +30,7 @@ your agent (Python)  --lk.audio_stream-->  visitor page (livekit-client)  -->  M
 pip install livekit-plugins-meshlite
 ```
 
-Requires Python 3.9+ and `livekit-agents` 1.x.
+Requires Python 3.10+ and `livekit-agents` 1.7 or later.
 
 ## Agent side
 
@@ -36,23 +42,54 @@ async def entrypoint(ctx: JobContext):
     await ctx.connect()
     session = AgentSession(stt=..., llm=..., tts=...)   # or a realtime model
 
-    avatar = meshlite.AvatarSession()           # visitor_identity="..." if several visitors share the room
+    avatar = meshlite.AvatarSession(
+        api_key=os.environ["MESHLITE_API_KEY"],               # secret key ml_sk_..., stays in the agent
+        publishable_key=os.environ["MESHLITE_PUBLISHABLE_KEY"],
+        origin="https://www.example.com",                     # the website that shows the face
+        avatar_id="your-avatar-id",
+    )
     await avatar.start(session, room=ctx.room)  # after ctx.connect(), before session.start()
 
     await session.start(agent=Agent(instructions="..."), room=ctx.room)
 ```
 
+Each argument can also come from the environment: `MESHLITE_API_KEY`,
+`MESHLITE_PUBLISHABLE_KEY`, `MESHLITE_ORIGIN`, `MESHLITE_AVATAR_ID` (and `MESHLITE_API_URL`).
+
 `AvatarSession.start()` waits for the visitor participant (the first standard participant,
-or `visitor_identity`) and replaces the session audio output with LiveKit's
-`DataStreamAudioOutput`. The agent then publishes no audio track: its voice reaches the
-page as data and the MeshLite SDK plays it in sync with the face.
+or `visitor_identity`), offers the MeshLite session to that participant with the RPC
+`meshlite.session_token`, and installs LiveKit's `DataStreamAudioOutput` as the session
+audio output. The agent then publishes no audio track: its voice reaches the page as data
+and the MeshLite SDK plays it in sync with the face.
 
 | Argument | Default | Meaning |
 |---|---|---|
+| `api_key` | `MESHLITE_API_KEY` | MeshLite secret key (`ml_sk_...`), never sent into the room |
+| `publishable_key` | `MESHLITE_PUBLISHABLE_KEY` | publishable key of the same workspace and environment |
+| `origin` | `MESHLITE_ORIGIN` | exact website origin, declared in the MeshLite console (`https://`, or `http://localhost` with test keys) |
+| `avatar_id` | `MESHLITE_AVATAR_ID` | avatar to show; the workspace default when empty |
+| `language` | none | start language of the lips: `"en"`, `"fr"` or `"zh-CN"` |
+| `max_session_tokens` | `10` | sessions the agent hands out per conversation (page reloads, retries) |
 | `visitor_identity` | first standard participant | browser participant whose page shows the avatar |
 | `sample_rate` | `24000` | PCM rate sent to the page (8000 to 48000) |
 | `clear_buffer_timeout` | `2.0` | seconds to wait for the page to confirm an interruption |
 | `follow_language` | `True` | send the language of each agent reply to the page (see below) |
+
+### How the session reaches the page, safely
+
+- The secret key stays in the agent process, on your servers, exactly where your backend
+  kept it before. Only the short session token (single use, 120 seconds) enters the room.
+- The origin comes from the agent configuration, never from the room. MeshLite still checks,
+  when the page exchanges the token, that the browser's real `Origin` is that origin, that it
+  is still allowed, and that the publishable key matches.
+- The token goes only to the visitor participant, by a point-to-point RPC whose caller
+  identity is set by the LiveKit server; anyone else gets error `2001`. It is never a
+  participant attribute or a broadcast message.
+- The page cannot choose the origin, the avatar or the audio mode: the agent ignores the RPC
+  payload. One request at a time, at least one second apart (`2002`), and at most
+  `max_session_tokens` per conversation (`2003`).
+- A refusal from MeshLite comes back as error `2001` with `{"code", "retryable"}` in the
+  error data; neither keys nor tokens are logged.
 
 ### Language of the lips
 
@@ -91,21 +128,29 @@ You need a MeshLite account on a plan that can embed the SDK on a website, a dec
 domain, a publishable key and a secret key of the same environment, and an avatar id
 (all in the MeshLite console).
 
-**1. Your server creates the MeshLite session** with `audio: "livekit"`. The secret key
-stays on your server:
+Your server only creates the LiveKit participant token.
+
+**1. Ask the agent for the MeshLite session.** The SDK calls `sessionToken` whenever it
+needs a session, so pass a function:
 
 ```js
-const upstream = await fetch("https://console.meshlite.io/api/v1/client-sessions", {
-  method: "POST",
-  headers: { Authorization: `Bearer ${process.env.MESHLITE_SECRET_KEY}`, "Content-Type": "application/json" },
-  body: JSON.stringify({
-    publishableKey: process.env.MESHLITE_PUBLISHABLE_KEY,
-    origin: "https://www.example.com",   // set by your server, never copied from the browser
-    avatar: "your-avatar-id",
-    audio: "livekit",
-  }),
-});
-const { sessionToken } = await upstream.json();
+async function sessionTokenFromAgent(room) {
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const agent = [...room.remoteParticipants.values()].find((p) => p.isAgent);
+    if (agent) {
+      try {
+        const reply = await room.localParticipant.performRpc({
+          destinationIdentity: agent.identity, method: "meshlite.session_token", payload: "{}",
+        });
+        return JSON.parse(reply).sessionToken;
+      } catch (error) {
+        if (![1400, 1401, 2002].includes(error.code)) throw error;   // agent not ready yet, or busy
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error("The agent did not hand over the MeshLite session.");
+}
 ```
 
 **2. The visitor page mounts the avatar and attaches the room** before connecting:
@@ -116,15 +161,15 @@ const { sessionToken } = await upstream.json();
 <script type="module">
   import { Room } from "https://cdn.jsdelivr.net/npm/livekit-client@2.23.0/+esm";
 
+  const room = new Room();
   const avatar = MeshLite.mount({
     container: "#avatar",
     avatar: "your-avatar-id",
     publishableKey: "ml_pk_live_...",
-    sessionToken,                                  // from your server (step 1)
+    sessionToken: () => sessionTokenFromAgent(room),   // from the agent (step 1)
     audio: "livekit",
   });
 
-  const room = new Room();
   const link = avatar.attachLiveKit(room);         // attach before connect so no speech is missed
   link.on("ready", ({ output }) => console.log("avatar ready, voice played by", output));
   link.on("fallback", ({ code }) => console.warn("avatar unavailable, the voice continues", code));
@@ -158,13 +203,15 @@ heard, the agent keeps receiving playback events and interruptions, and `link` e
 - Maximum session duration: 2 hours.
 - LiveKit recordings (egress) do not contain the agent voice, since no audio track is
   published.
-- The MeshLite avatar is not a room participant: `avatar.avatar_identity` on the agent side
-  is the visitor identity.
+- The MeshLite avatar is not a room participant: `avatar.avatar_identity` is the reserved
+  name `meshlite-avatar`, which no participant uses (never the visitor), and
+  `wait_for_join()` returns once the page has received its MeshLite session.
 
 ## Example app
 
 [`examples/browser-avatar`](examples/browser-avatar) is a complete local demo: a LiveKit
-agent, a small Python server that creates both session tokens, and a page with the avatar.
+agent that starts the MeshLite session, a small Python server that creates the LiveKit
+participant token, and a page with the avatar.
 Fill in its `.env` once, then one command does everything (virtual environment,
 dependencies, `.env` check, agent and server together, browser, clean stop on Ctrl+C), on
 Windows, macOS and Linux:

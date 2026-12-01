@@ -26,9 +26,9 @@ page; `--no-install` leaves the virtual environment alone.
 | File | Role |
 |---|---|
 | `run.py` | one-command launcher (virtual environment, `.env` check, agent + server, clean stop) |
-| `agent.py` | LiveKit agent (OpenAI or Azure OpenAI realtime model) whose voice is routed to the avatar by `livekit-plugins-meshlite` |
-| `server.py` | serves the page and creates the LiveKit participant token and the MeshLite session token (`audio: "livekit"`) |
-| `index.html` | the visitor page: mounts the avatar, attaches the LiveKit room, publishes the microphone |
+| `agent.py` | LiveKit agent (OpenAI or Azure OpenAI realtime model); `livekit-plugins-meshlite` starts the MeshLite session, hands it to the page and routes the voice to the avatar |
+| `server.py` | serves the page and creates the LiveKit participant token |
+| `index.html` | the visitor page: asks the agent for the MeshLite session, mounts the avatar, attaches the LiveKit room, publishes the microphone |
 
 ## Prepare your accounts
 
@@ -80,9 +80,10 @@ python server.py                 # terminal 2
 ## Troubleshooting
 
 - **`.env` problems**: `python run.py --check` names each missing setting.
-- **"meshlite_session_refused"**: the publishable key, secret key, avatar id and
-  `PUBLIC_ORIGIN` must belong to the same environment (test or live), and the origin must be
-  declared as a domain in the MeshLite console.
+- **"Avatar unavailable" and a MeshLite refusal in the `[agent]` log**: the publishable
+  key, secret key, avatar id and `PUBLIC_ORIGIN` must belong to the same environment (test
+  or live), and the origin must be declared as a domain in the MeshLite console. The log
+  gives the MeshLite error code.
 - **No voice on the page**: click **Enable sound** if it appears (browsers need a click
   before they play sound), and check that the agent line `registered worker` is in the log.
 - **The agent does not answer**: check `OPENAI_API_KEY` (or the `AZURE_OPENAI_*` settings),
@@ -98,5 +99,6 @@ python server.py                 # terminal 2
 ## Going live
 
 - Use live keys and declare your HTTPS domain in the MeshLite console (`PUBLIC_ORIGIN`).
-- Authenticate your visitors and rate-limit `/api/session`: it creates a conversation.
+- Authenticate your visitors and rate-limit `/api/session`: each room gets an agent, which
+  creates a conversation.
 - Run the agent as a LiveKit worker (LiveKit Cloud or your own deployment): `python agent.py start`.
