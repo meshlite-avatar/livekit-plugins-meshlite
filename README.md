@@ -32,6 +32,18 @@ pip install livekit-plugins-meshlite
 
 Requires Python 3.10+ and `livekit-agents` 1.7 or later.
 
+## Upgrading from 0.2.0
+
+0.2.0 keeps working: there your web server creates the MeshLite session. To stay on it, pin
+`livekit-plugins-meshlite==0.2.0` and follow the [0.2.0 README](https://github.com/meshlite-avatar/livekit-plugins-meshlite/tree/v0.2.0#readme).
+To move to 0.3.0, make three changes:
+
+1. Agent: pass `api_key`, `publishable_key`, `origin` and `avatar_id` to `meshlite.AvatarSession`
+   (or set the `MESHLITE_*` environment variables below).
+2. Server: stop creating the MeshLite session; only issue the LiveKit participant token.
+3. Page: pass `sessionToken: () => sessionTokenFromAgent(room)` instead of a token from your
+   server (see [Browser side](#browser-side)).
+
 ## Agent side
 
 ```python
