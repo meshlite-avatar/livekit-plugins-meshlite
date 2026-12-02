@@ -1,7 +1,8 @@
 """Example LiveKit agent with a MeshLite face.
 
 The agent talks with an OpenAI realtime model, or an Azure OpenAI one (see .env.example;
-any STT + LLM + TTS pipeline works the same way). The MeshLite plugin sends its voice to the visitor's page, where the avatar
+any STT + LLM + TTS pipeline works the same way). The MeshLite plugin starts the avatar session, hands it to the visitor's page and sends
+the voice there, where the avatar
 speaks it with matching lips.
 
 Run:  python run.py   (starts this agent and the web server together)
@@ -44,9 +45,17 @@ async def entrypoint(ctx: JobContext) -> None:
         resume_false_interruption=False,
     )
 
-    # Route the agent voice to the visitor's page instead of publishing an audio track.
+    # The agent starts the MeshLite session with the secret key, for the website origin set
+    # here (never read from the room), and hands it to the visitor's page over a LiveKit RPC.
+    # It also routes the agent voice to that page instead of publishing an audio track.
     # Call it after ctx.connect() and before session.start().
-    avatar = meshlite.AvatarSession()
+    avatar = meshlite.AvatarSession(
+        api_key=os.environ["MESHLITE_SECRET_KEY"],
+        publishable_key=os.environ["MESHLITE_PUBLISHABLE_KEY"],
+        origin=os.environ.get("PUBLIC_ORIGIN", "http://localhost:8080"),
+        avatar_id=os.environ["MESHLITE_AVATAR"],
+        api_url=os.environ.get("MESHLITE_API", meshlite.DEFAULT_API_URL),
+    )
     await avatar.start(session, room=ctx.room)
 
     await session.start(agent=Agent(instructions=INSTRUCTIONS), room=ctx.room)

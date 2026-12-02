@@ -10,7 +10,7 @@ Fill in .env first (copy .env.example). Then run.py:
   4. opens http://localhost:8080 (or the PORT from .env);
   5. stops both cleanly on Ctrl+C.
 
-Only the standard library is used here, so any Python 3.9+ works on Windows, macOS and Linux.
+Only the standard library is used here; the virtual environment it creates needs Python 3.10+ (Windows, macOS and Linux).
 
 Options:
   --check        only check .env, then exit
@@ -446,8 +446,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     setup_console()
 
-    if sys.version_info < (3, 9):
-        raise SystemExit("Python 3.9 or later is required.")
+    if sys.version_info < (3, 10):
+        raise SystemExit("Python 3.10 or later is required.")
 
     settings = check_env()
     if args.check:

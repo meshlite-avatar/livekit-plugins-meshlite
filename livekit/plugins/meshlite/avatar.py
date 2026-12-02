@@ -1,81 +1,147 @@
 """MeshLite avatar for LiveKit Agents.
 
-The MeshLite avatar is not a participant of the room and the agent never
-renders or publishes video. The visitor's web page shows the avatar with the
-MeshLite web SDK (``audio: "livekit"`` + ``controller.attachLiveKit(room)``);
-this module only routes the agent voice to that page.
+The MeshLite face is drawn on the visitor's own device, by the MeshLite web
+SDK in the visitor's page. There is no avatar participant and no video track.
 
-Wire protocol (the LiveKit Agents avatar data-stream protocol):
+What the agent does (:class:`AvatarSession`):
 
-* agent -> visitor: one ``lk.audio_stream`` byte stream per speech segment,
-  16-bit PCM, ``sample_rate`` and ``num_channels`` stream attributes;
-* agent -> visitor: RPC ``lk.clear_buffer`` on interruption;
-* visitor -> agent: RPC ``lk.playback_started`` and ``lk.playback_finished``
-  (``{"playback_position": float, "interrupted": bool}``).
-
-MeshLite addition: after each agent reply whose language is clear, RPC
-``meshlite.set_language`` (``{"language": "en" | "fr" | "zh-CN"}``) so the page
-loads the lip model of the language the agent really speaks. The web SDK
-(1.11.62 and later) answers it inside ``attachLiveKit(room)``; older pages
-answer "unsupported method" and keep their language.
+1. **Starts the MeshLite session.** With the workspace secret key
+   (``MESHLITE_API_KEY``), the agent creates the face session on the MeshLite
+   control plane (``audio: "livekit"``). The session token is short-lived,
+   single-use and bound to the website origin set in the agent configuration
+   (``MESHLITE_ORIGIN``, authorized in the MeshLite console) and to the
+   publishable key; the page can only open it from that origin.
+2. **Hands it to the visitor page only.** The page asks for it with the RPC
+   ``meshlite.session_token``. The agent answers the visitor participant
+   only (caller identity set by the LiveKit server), one request at a time,
+   with a cap per session.
+3. **Routes its voice to the page** with the avatar data-stream protocol
+   (``lk.audio_stream`` + ``lk.clear_buffer`` / ``lk.playback_*`` RPCs), as
+   the other avatar plugins do between the agent and their avatar worker.
+4. **Keeps the lips in the agent's language.** After each reply whose
+   language is clear, RPC ``meshlite.set_language``
+   (``{"language": "en" | "fr" | "zh-CN"}``) so the page loads the lip model
+   of the language the agent really speaks.
 """
 
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
+import os
+import time
+
+import aiohttp
 
 from livekit import rtc
 from livekit.agents import AgentSession, utils
-from livekit.agents.voice.avatar import DataStreamAudioOutput
+from livekit.agents.metrics.base import AvatarMetrics, Metadata
+from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 
+from .api import (
+    DEFAULT_API_URL,
+    MeshLiteError,
+    create_client_session,
+    normalize_api_url,
+    normalize_origin,
+)
 from .languages import MESHLITE_LANGUAGES, spoken_language_of
 from .log import logger
 
 DEFAULT_SAMPLE_RATE = 24000
 _MIN_SAMPLE_RATE = 8000
 _MAX_SAMPLE_RATE = 48000
+
+SESSION_TOKEN_RPC = "meshlite.session_token"
 SET_LANGUAGE_RPC = "meshlite.set_language"
 _SET_LANGUAGE_TIMEOUT = 5.0
 
-try:
-    _OUTPUT_PARAMS = inspect.signature(DataStreamAudioOutput.__init__).parameters
-except (TypeError, ValueError):  # pragma: no cover - exotic builds
-    _OUTPUT_PARAMS = {}
+# RPC error codes returned to the page (application range, outside 1xxx).
+SESSION_FAILED_ERROR = 2001  # refused (not the visitor, or MeshLite said no)
+SESSION_BUSY_ERROR = 2002  # retry in a moment
+SESSION_LIMIT_ERROR = 2003  # no more sessions for this conversation
+
+DEFAULT_MAX_SESSION_TOKENS = 10
+_TOKEN_MIN_INTERVAL = 1.0
+_HTTP_TIMEOUT = 8.0
+
+# Reserved identity: MeshLite never joins the room. Reporting a name that no
+# participant uses keeps the base cleanup from ever removing the visitor.
+_AVATAR_IDENTITY = "meshlite-avatar"
 
 
-class AvatarSession:
-    """Route an :class:`~livekit.agents.AgentSession` voice to a MeshLite avatar.
+class AvatarSession(BaseAvatarSession):
+    """A MeshLite avatar session, drawn on the visitor's device.
 
     Call :meth:`start` after ``await ctx.connect()`` and **before**
-    ``await session.start(...)``: the agent then sends its voice to the
-    visitor's page instead of publishing an audio track, and the page plays
-    it in sync with the avatar's face.
+    ``await session.start(...)``.
 
     Args:
-        visitor_identity: identity of the browser participant whose page
-            shows the avatar. When omitted, the first standard (non-agent,
-            non-SIP) remote participant of the room is used, which is the
-            participant :class:`AgentSession` links to by default.
-        sample_rate: PCM rate sent to the page. The page converts any rate;
-            24 kHz matches the MeshLite engine and keeps the stream small.
-        clear_buffer_timeout: seconds the agent waits for the page to confirm
-            an interruption before it considers the speech stopped.
+        api_key: MeshLite secret key (``ml_sk_...``). Defaults to
+            ``MESHLITE_API_KEY``. Stays in the agent; never sent to the room.
+        publishable_key: MeshLite publishable key (``ml_pk_...``), the one the
+            page mounts the face with. Defaults to ``MESHLITE_PUBLISHABLE_KEY``.
+        origin: origin of the website that shows the face, exactly as
+            authorized in the MeshLite console (``https://www.example.com``).
+            Defaults to ``MESHLITE_ORIGIN``. Set by you, never read from the
+            room.
+        avatar_id: MeshLite avatar to show. Defaults to ``MESHLITE_AVATAR_ID``,
+            else the workspace default avatar.
+        language: language the agent starts in (``"en"``, ``"fr"`` or
+            ``"zh-CN"``): it picks the first lip model.
+        visitor_identity: identity of the browser participant whose page shows
+            the face. When omitted, the first standard (non-agent, non-SIP)
+            remote participant, the one :class:`AgentSession` links to.
+        sample_rate: PCM rate sent to the page. 24 kHz matches the engine.
+        clear_buffer_timeout: seconds to wait for the page to confirm an
+            interruption before the speech is considered stopped.
         follow_language: after each reply, tell the page the language the
-            agent spoke (English, French or Mandarin Chinese, when it is
-            clear) so the lips follow a conversation that changes language.
-            The new lip model takes over from the next reply.
+            agent spoke (when it is clear) so the lips follow a conversation
+            that changes language.
+        max_session_tokens: how many session tokens the visitor page may get
+            during this session (first start plus reloads and retries).
+        api_url: MeshLite control plane. Defaults to ``MESHLITE_API_URL``,
+            else ``https://console.meshlite.io``.
+        http_session: optional ``aiohttp.ClientSession``; by default the job's
+            shared session.
     """
 
     def __init__(
         self,
         *,
+        api_key: str | None = None,
+        publishable_key: str | None = None,
+        origin: str | None = None,
+        avatar_id: str | None = None,
+        language: str | None = None,
         visitor_identity: str | None = None,
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         clear_buffer_timeout: float | None = 2.0,
         follow_language: bool = True,
+        max_session_tokens: int = DEFAULT_MAX_SESSION_TOKENS,
+        api_url: str | None = None,
+        http_session: aiohttp.ClientSession | None = None,
     ) -> None:
+        super().__init__()
+        api_key = api_key or os.getenv("MESHLITE_API_KEY")
+        publishable_key = publishable_key or os.getenv("MESHLITE_PUBLISHABLE_KEY")
+        origin = origin or os.getenv("MESHLITE_ORIGIN")
+        avatar_id = avatar_id or os.getenv("MESHLITE_AVATAR_ID") or None
+        api_url = api_url or os.getenv("MESHLITE_API_URL") or DEFAULT_API_URL
+        if not api_key:
+            raise ValueError("MESHLITE_API_KEY must be set by argument or environment variable")
+        if not publishable_key:
+            raise ValueError(
+                "MESHLITE_PUBLISHABLE_KEY must be set by argument or environment variable"
+            )
+        if api_key == publishable_key:
+            raise ValueError("api_key must be the secret key, not the publishable key")
+        if not origin:
+            raise ValueError(
+                "MESHLITE_ORIGIN must be set: the website origin authorized in the MeshLite console"
+            )
+        if language is not None and language not in MESHLITE_LANGUAGES:
+            raise ValueError(f"language must be one of {', '.join(MESHLITE_LANGUAGES)}")
         if visitor_identity is not None and (
             not isinstance(visitor_identity, str) or not visitor_identity.strip()
         ):
@@ -90,48 +156,71 @@ class AvatarSession:
             )
         if clear_buffer_timeout is not None and not clear_buffer_timeout >= 0:
             raise ValueError("clear_buffer_timeout must be >= 0 or None")
+        if isinstance(max_session_tokens, bool) or not isinstance(max_session_tokens, int) or max_session_tokens < 1:
+            raise ValueError("max_session_tokens must be a positive integer")
 
+        self._api_key = api_key
+        self._publishable_key = publishable_key
+        self._origin = normalize_origin(origin)
+        self._api_url = normalize_api_url(api_url)
+        self._avatar_id = avatar_id
+        self._start_language = language
         self._visitor_identity = visitor_identity
         self._sample_rate = sample_rate
         self._clear_buffer_timeout = clear_buffer_timeout
-        self._audio_output: DataStreamAudioOutput | None = None
-        self._agent_session: AgentSession | None = None
-        self._starting = False
-        self._closed = False
         self._follow_language = bool(follow_language)
-        self._language: str | None = None
+        self._max_session_tokens = max_session_tokens
+        self._http_session = http_session
+        self._own_http_session: aiohttp.ClientSession | None = None
+
+        self._audio_output: DataStreamAudioOutput | None = None
+        self._starting = False
+        self._started = False
+        self._closed = False
+        self._language: str | None = language
         self._language_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
-        self._room: rtc.Room | None = None
+        self._token_busy = False
+        self._tokens_issued = 0
+        self._last_token_at = 0.0
+        self._session_handed: asyncio.Event = asyncio.Event()
 
     @property
     def provider(self) -> str:
         return "meshlite"
 
     @property
-    def visitor_identity(self) -> str | None:
-        """Identity of the participant that renders the avatar (known after start)."""
-        return self._visitor_identity
+    def avatar_identity(self) -> str:
+        """Reserved identity, never used by a participant.
+
+        The face is drawn in the visitor's page: MeshLite adds no participant
+        to the room, so there is nothing to remove when the session closes.
+        """
+        return _AVATAR_IDENTITY
 
     @property
-    def avatar_identity(self) -> str:
-        """The participant whose page renders the avatar.
-
-        MeshLite has no avatar participant: the avatar lives in the visitor's
-        page, so this is the visitor identity.
-        """
-        if self._visitor_identity is None:
-            raise RuntimeError("the visitor identity is known once start() has returned")
+    def visitor_identity(self) -> str | None:
+        """Identity of the participant whose page shows the face (known after start)."""
         return self._visitor_identity
 
     @property
     def audio_output(self) -> DataStreamAudioOutput | None:
         return self._audio_output
 
+    @property
+    def origin(self) -> str:
+        """Website origin the MeshLite sessions are bound to."""
+        return self._origin
+
+    @property
+    def language(self) -> str | None:
+        """Language of the current lip model, as far as the agent knows."""
+        return self._language
+
     async def start(self, agent_session: AgentSession, room: rtc.Room) -> None:
         if self._closed:
             raise RuntimeError("this MeshLite AvatarSession is closed")
-        if self._starting or self._audio_output is not None:
+        if self._starting or self._started:
             raise RuntimeError("MeshLite AvatarSession.start() can only be called once")
         self._starting = True
         try:
@@ -149,68 +238,119 @@ class AvatarSession:
                 identity = participant.identity
             if self._closed:
                 raise RuntimeError("this MeshLite AvatarSession was closed while starting")
+            self._visitor_identity = identity
 
-            previous = agent_session.output.audio
-            if previous is not None:
-                logger.warning(
-                    "replacing the session audio output with the MeshLite avatar output; "
-                    "call AvatarSession.start() before AgentSession.start() so the agent "
-                    "does not publish its own audio track",
-                    extra={"previous_output": getattr(previous, "label", type(previous).__name__)},
-                )
+            await super().start(agent_session, room)
 
-            options: dict[str, object] = {}
-            if "clear_buffer_timeout" in _OUTPUT_PARAMS:
-                options["clear_buffer_timeout"] = self._clear_buffer_timeout
-            if "wait_playback_start" in _OUTPUT_PARAMS:
-                # The page reports when the avatar really starts speaking.
-                options["wait_playback_start"] = True
+            room.local_participant.register_rpc_method(SESSION_TOKEN_RPC, self._on_session_token)
+
             output = DataStreamAudioOutput(
                 room,
                 destination_identity=identity,
                 sample_rate=self._sample_rate,
-                **options,  # type: ignore[arg-type]
+                clear_buffer_timeout=self._clear_buffer_timeout,
+                # the page reports when the face really starts speaking
+                wait_playback_start=True,
             )
-            agent_session.output.audio = output
-
-            self._visitor_identity = identity
+            agent_session.output.replace_audio_tail(output)
             self._audio_output = output
-            self._agent_session = agent_session
-            self._room = room
+
             if self._follow_language:
-                agent_session.on("conversation_item_added", self._on_conversation_item)
-            logger.info(
-                "MeshLite avatar voice routed to the visitor page",
-                extra={"visitor_identity": identity, "sample_rate": self._sample_rate},
+                agent_session.on("conversation_item_added", self._on_reply_language)
+            self._started = True
+            logger.debug(
+                "MeshLite avatar ready for the visitor page",
+                extra={"visitor_identity": identity, "origin": self._origin},
             )
         finally:
             self._starting = False
 
     async def aclose(self) -> None:
-        """Stop routing the voice to the avatar.
-
-        Unlike video avatar plugins this never removes a participant from the
-        room: the only participant involved is the visitor.
-        """
         if self._closed:
             return
         self._closed = True
-        session, output = self._agent_session, self._audio_output
-        self._agent_session = None
-        if session is not None and self._follow_language:
-            try:
-                session.off("conversation_item_added", self._on_conversation_item)
-            except (KeyError, ValueError):
-                pass
+        room, session = self._room, self._agent_session
+        if room is not None and self._started:
+            room.local_participant.unregister_rpc_method(SESSION_TOKEN_RPC)
+        if session is not None and self._follow_language and self._started:
+            session.off("conversation_item_added", self._on_reply_language)
         for task in list(self._tasks):
             task.cancel()
-        if session is not None and output is not None and session.output.audio is output:
-            session.output.audio = None
+        await super().aclose()
+        if self._own_http_session is not None:
+            await self._own_http_session.close()
+            self._own_http_session = None
 
-    @property
-    def language(self) -> str | None:
-        """Last language the page accepted (``None`` until one was sent)."""
-        return self._language
+    # -- session token -----------------------------------------------------
+
+    def _http(self) -> aiohttp.ClientSession:
+        if self._http_session is not None:
+            return self._http_session
+        try:
+            return utils.http_context.http_session()
+        except RuntimeError:
+            if self._own_http_session is None:
+                self._own_http_session = aiohttp.ClientSession()
+            return self._own_http_session
+
+    async def _on_session_token(self, data: rtc.RpcInvocationData) -> str:
+        # Only the visitor whose page shows the face gets a session. The caller
+        # identity is set by the LiveKit server, not by the caller.
+        if data.caller_identity != self._visitor_identity or self._closed:
+            raise rtc.RpcError(SESSION_FAILED_ERROR, "not the visitor of this avatar")
+        if self._token_busy:
+            raise rtc.RpcError(SESSION_BUSY_ERROR, "a session is already being created")
+        if self._tokens_issued >= self._max_session_tokens:
+            raise rtc.RpcError(SESSION_LIMIT_ERROR, "session limit reached for this conversation")
+        now = time.monotonic()
+        if self._tokens_issued and now - self._last_token_at < _TOKEN_MIN_INTERVAL:
+            raise rtc.RpcError(SESSION_BUSY_ERROR, "too many session requests, retry in a moment")
+        self._token_busy = True
+        try:
+            session = await create_client_session(
+                self._http(),
+                api_url=self._api_url,
+                api_key=self._api_key,
+                publishable_key=self._publishable_key,
+                origin=self._origin,
+                avatar=self._avatar_id,
+                language=self._language or self._start_language,
+                timeout=_HTTP_TIMEOUT,
+            )
+        except MeshLiteError as error:
+            logger.warning(
+                "MeshLite could not create the avatar session",
+                extra={"code": error.code, "status": error.status},
+            )
+            raise rtc.RpcError(
+                SESSION_FAILED_ERROR,
+                "MeshLite session unavailable",
+                json.dumps({"code": error.code, "retryable": error.retryable}),
+            ) from None
+        finally:
+            self._token_busy = False
+        self._tokens_issued += 1
+        self._last_token_at = time.monotonic()
+        self._session_handed.set()
+        logger.debug("MeshLite session handed to the visitor page")
+        return json.dumps({"sessionToken": session.session_token, "expiresAt": session.expires_at})
+
+    async def _wait_avatar_join(self) -> None:
+        # No avatar participant: the face has started once the visitor page
+        # received its MeshLite session.
+        started_time = time.time()
+        await self._session_handed.wait()
+        joined_time = time.time()
+        self._emit_metrics(
+            AvatarMetrics(
+                timestamp=joined_time,
+                session_started_time=started_time,
+                avatar_joined_time=joined_time,
+                metadata=Metadata(model_provider=self.provider),
+            )
+        )
+
+    # -- language ----------------------------------------------------------
 
     async def set_language(self, language: str) -> bool:
         """Ask the page to load the lip model of ``language``.
@@ -222,13 +362,13 @@ class AvatarSession:
             language: ``"en"``, ``"fr"`` or ``"zh-CN"``.
 
         Returns:
-            ``True`` when the page applied it, ``False`` when the page could
-            not (older SDK, page not attached yet, unknown language there).
+            ``True`` when the page applied it, ``False`` when it could not
+            (older SDK, page not attached yet).
         """
         if language not in MESHLITE_LANGUAGES:
             raise ValueError(f"language must be one of {', '.join(MESHLITE_LANGUAGES)}")
         room, identity = self._room, self._visitor_identity
-        if self._closed or room is None or identity is None:
+        if self._closed or not self._started or room is None or identity is None:
             raise RuntimeError("start the MeshLite AvatarSession before setting its language")
         async with self._language_lock:
             if language == self._language:
@@ -254,10 +394,9 @@ class AvatarSession:
                     )
                 return False
             self._language = language
-            logger.debug("avatar language changed", extra={"language": language})
             return True
 
-    def _on_conversation_item(self, event: object) -> None:
+    def _on_reply_language(self, event: object) -> None:
         item = getattr(event, "item", None)
         if getattr(item, "role", None) != "assistant":
             return
