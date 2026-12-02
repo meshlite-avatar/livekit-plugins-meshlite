@@ -9,7 +9,7 @@ cp .env.example .env      # Windows: copy .env.example .env
 python run.py
 ```
 
-`run.py` does the rest, on Windows, macOS and Linux (Python 3.9 or later):
+`run.py` does the rest, on Windows, macOS and Linux (Python 3.10 or later):
 
 1. creates a virtual environment in `.venv` and installs `requirements.txt` (first run only);
 2. checks `.env` and lists what is missing or wrong, without ever printing a value;
