@@ -1,9 +1,13 @@
 # livekit-plugins-meshlite
 
-Give your [LiveKit Agents](https://docs.livekit.io/agents/) voice agent a lip-synced
-[MeshLite](https://meshlite.io) face. Your agent keeps its own speech-to-text, LLM and
-voice (or realtime model); MeshLite only renders the face, on the visitor's own phone
-or computer.
+Add a talking avatar to your voice AI agent. This LiveKit avatar plugin gives a
+[LiveKit Agents](https://docs.livekit.io/agents/) voice agent a real-time AI avatar from
+[MeshLite](https://meshlite.io), with lips that follow the agent's voice. Your agent keeps
+its own speech-to-text, LLM and voice (or realtime model). The face is drawn on the
+visitor's own phone or computer.
+
+Toda Labs, the company that makes MeshLite, maintains this plugin. Step-by-step guide:
+[meshlite.io/docs#livekit](https://meshlite.io/docs#livekit).
 
 ```
 your agent (Python)  --POST /api/v1/client-sessions (secret key)-->  MeshLite
