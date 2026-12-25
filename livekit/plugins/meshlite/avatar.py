@@ -19,9 +19,8 @@ What the agent does (:class:`AvatarSession`):
    (``lk.audio_stream`` + ``lk.clear_buffer`` / ``lk.playback_*`` RPCs), as
    the other avatar plugins do between the agent and their avatar worker.
 4. **Keeps the lips in the agent's language.** After each reply whose
-   language is clear, RPC ``meshlite.set_language``
-   (``{"language": "en" | "fr" | "zh-CN"}``) so the page loads the lip model
-   of the language the agent really speaks.
+   language is clear, RPC ``meshlite.set_language`` so the lips follow the
+   language the agent really speaks.
 """
 
 from __future__ import annotations
@@ -45,7 +44,7 @@ from .api import (
     normalize_api_url,
     normalize_origin,
 )
-from .languages import MESHLITE_LANGUAGES, spoken_language_of
+from .languages import lip_language_of, spoken_language_of
 from .log import logger
 
 DEFAULT_SAMPLE_RATE = 24000
@@ -55,6 +54,7 @@ _MAX_SAMPLE_RATE = 48000
 SESSION_TOKEN_RPC = "meshlite.session_token"
 SET_LANGUAGE_RPC = "meshlite.set_language"
 _SET_LANGUAGE_TIMEOUT = 5.0
+_LIPS_KEPT = "the avatar speaks this language with its current lips"
 
 # RPC error codes returned to the page (application range, outside 1xxx).
 SESSION_FAILED_ERROR = 2001  # refused (not the visitor, or MeshLite said no)
@@ -87,8 +87,9 @@ class AvatarSession(BaseAvatarSession):
             room.
         avatar_id: MeshLite avatar to show. Defaults to ``MESHLITE_AVATAR_ID``,
             else the workspace default avatar.
-        language: language the agent starts in (``"en"``, ``"fr"`` or
-            ``"zh-CN"``): it picks the first lip model.
+        language: language the agent starts in, in any format
+            :class:`LanguageCode` accepts (``"en"``, ``"en-US"``, ``"french"``,
+            ``"zh"``). Any language works.
         visitor_identity: identity of the browser participant whose page shows
             the face. When omitted, the first standard (non-agent, non-SIP)
             remote participant, the one :class:`AgentSession` links to.
@@ -140,8 +141,12 @@ class AvatarSession(BaseAvatarSession):
             raise ValueError(
                 "MESHLITE_ORIGIN must be set: the website origin authorized in the MeshLite console"
             )
-        if language is not None and language not in MESHLITE_LANGUAGES:
-            raise ValueError(f"language must be one of {', '.join(MESHLITE_LANGUAGES)}")
+        if language is not None:
+            lip_language = lip_language_of(language)
+            if lip_language is None:
+                logger.info(_LIPS_KEPT, extra={"language": language})
+        else:
+            lip_language = None
         if visitor_identity is not None and (
             not isinstance(visitor_identity, str) or not visitor_identity.strip()
         ):
@@ -164,7 +169,7 @@ class AvatarSession(BaseAvatarSession):
         self._origin = normalize_origin(origin)
         self._api_url = normalize_api_url(api_url)
         self._avatar_id = avatar_id
-        self._start_language = language
+        self._start_language = lip_language
         self._visitor_identity = visitor_identity
         self._sample_rate = sample_rate
         self._clear_buffer_timeout = clear_buffer_timeout
@@ -177,7 +182,10 @@ class AvatarSession(BaseAvatarSession):
         self._starting = False
         self._started = False
         self._closed = False
-        self._language: str | None = language
+        self._language: str | None = lip_language
+        # The declared language keeps the current lips, so the replies must not
+        # change them.
+        self._follow_paused = language is not None and lip_language is None
         self._language_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
         self._token_busy = False
@@ -214,7 +222,7 @@ class AvatarSession(BaseAvatarSession):
 
     @property
     def language(self) -> str | None:
-        """Language of the current lip model, as far as the agent knows."""
+        """Last language the page accepted, as far as the agent knows."""
         return self._language
 
     async def start(self, agent_session: AgentSession, room: rtc.Room) -> None:
@@ -353,24 +361,41 @@ class AvatarSession(BaseAvatarSession):
     # -- language ----------------------------------------------------------
 
     async def set_language(self, language: str) -> bool:
-        """Ask the page to load the lip model of ``language``.
+        """Tell the page which language the agent speaks now.
 
         Use it when your agent switches language on its own terms; with
         ``follow_language=True`` the plugin already does it after each reply.
 
         Args:
-            language: ``"en"``, ``"fr"`` or ``"zh-CN"``.
+            language: any language, in any format :class:`LanguageCode` accepts
+                (``"en-US"``, ``"french"``, ``"zh"``). When the lips stay as they
+                are, ``follow_language`` pauses until a call that changes them.
 
         Returns:
-            ``True`` when the page applied it, ``False`` when it could not
-            (older SDK, page not attached yet).
+            ``True`` when the page applied it, ``False`` when the lips did not
+            change (nothing to change, older SDK, page not attached yet).
+            Waits for a change already sent to the page.
+
+        Raises:
+            ValueError: If ``language`` is not a language name or code.
         """
-        if language not in MESHLITE_LANGUAGES:
-            raise ValueError(f"language must be one of {', '.join(MESHLITE_LANGUAGES)}")
+        lip_language = lip_language_of(language)
+        if self._closed or not self._started:
+            raise RuntimeError("start the MeshLite AvatarSession before setting its language")
+        self._follow_paused = lip_language is None
+        if lip_language is None:
+            logger.info(_LIPS_KEPT, extra={"language": language})
+            async with self._language_lock:  # let a change already sent finish
+                return False
+        return await self._send_language(lip_language)
+
+    async def _send_language(self, language: str, *, following: bool = False) -> bool:
         room, identity = self._room, self._visitor_identity
         if self._closed or not self._started or room is None or identity is None:
             raise RuntimeError("start the MeshLite AvatarSession before setting its language")
         async with self._language_lock:
+            if following and self._follow_paused:
+                return False
             if language == self._language:
                 return True
             try:
@@ -402,7 +427,7 @@ class AvatarSession(BaseAvatarSession):
             return
         text = getattr(item, "text_content", None)
         language = spoken_language_of(text) if isinstance(text, str) else None
-        if language is None or language == self._language or self._closed:
+        if language is None or language == self._language or self._closed or self._follow_paused:
             return
         task = asyncio.ensure_future(self._follow(language))
         self._tasks.add(task)
@@ -410,8 +435,8 @@ class AvatarSession(BaseAvatarSession):
 
     async def _follow(self, language: str) -> None:
         try:
-            await self.set_language(language)
+            await self._send_language(language, following=True)
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 - never break the agent for a lip model
+        except Exception:  # noqa: BLE001 - never break the agent for the lips
             logger.exception("could not send the avatar language")
