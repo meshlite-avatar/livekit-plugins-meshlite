@@ -31,7 +31,7 @@ LIVEKIT_API_SECRET = os.environ["LIVEKIT_API_SECRET"]
 MESHLITE_API = os.environ.get("MESHLITE_API", "https://console.meshlite.io").rstrip("/")
 MESHLITE_PUBLISHABLE_KEY = os.environ["MESHLITE_PUBLISHABLE_KEY"]
 MESHLITE_AVATAR = os.environ["MESHLITE_AVATAR"]
-MESHLITE_SDK_VERSION = os.environ.get("MESHLITE_SDK_VERSION", "1.11.52")
+MESHLITE_SDK_VERSION = os.environ.get("MESHLITE_SDK_VERSION", "1.11.74")
 PORT = int(os.environ.get("PORT", "8080"))
 
 NO_STORE = {"Cache-Control": "no-store"}
