@@ -40,7 +40,7 @@ Requires Python 3.10+ and `livekit-agents` 1.7 or later.
 
 0.2.0 keeps working: there your web server creates the MeshLite session. To stay on it, pin
 `livekit-plugins-meshlite==0.2.0` and follow the [0.2.0 README](https://github.com/meshlite-avatar/livekit-plugins-meshlite/tree/v0.2.0#readme).
-To move to 0.3.0, make three changes:
+To move to 0.3.0 or later, make three changes:
 
 1. Agent: pass `api_key`, `publishable_key`, `origin` and `avatar_id` to `meshlite.AvatarSession`
    (or set the `MESHLITE_*` environment variables below).
@@ -84,7 +84,7 @@ and the MeshLite SDK plays it in sync with the face.
 | `publishable_key` | `MESHLITE_PUBLISHABLE_KEY` | publishable key of the same workspace and environment |
 | `origin` | `MESHLITE_ORIGIN` | exact website origin, declared in the MeshLite console (`https://`, or `http://localhost` with test keys) |
 | `avatar_id` | `MESHLITE_AVATAR_ID` | avatar to show; the workspace default when empty |
-| `language` | none | optional start hint for the lips, for example `"en"`; without it, the agent can still speak any language |
+| `language` | none | language the agent starts in, for example `"en"`, `"es"` or `"japanese"`; any language works |
 | `max_session_tokens` | `10` | sessions the agent hands out per conversation (page reloads, retries) |
 | `visitor_identity` | first standard participant | browser participant whose page shows the avatar |
 | `sample_rate` | `24000` | PCM rate sent to the page (8000 to 48000) |
@@ -117,7 +117,7 @@ RPC `meshlite.set_language`, and the lips follow from the next reply on (MeshLit
 
 ```python
 avatar = meshlite.AvatarSession(follow_language=False)   # keep the session language
-await avatar.set_language("en")                          # or set it yourself
+await avatar.set_language("es")                          # or say it yourself: any language
 avatar.language                                          # last language the page accepted
 ```
 
