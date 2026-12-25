@@ -84,7 +84,7 @@ and the MeshLite SDK plays it in sync with the face.
 | `publishable_key` | `MESHLITE_PUBLISHABLE_KEY` | publishable key of the same workspace and environment |
 | `origin` | `MESHLITE_ORIGIN` | exact website origin, declared in the MeshLite console (`https://`, or `http://localhost` with test keys) |
 | `avatar_id` | `MESHLITE_AVATAR_ID` | avatar to show; the workspace default when empty |
-| `language` | none | start language of the lips: `"en"`, `"fr"` or `"zh-CN"` |
+| `language` | none | optional start hint for the lips, for example `"en"`; without it, the agent can still speak any language |
 | `max_session_tokens` | `10` | sessions the agent hands out per conversation (page reloads, retries) |
 | `visitor_identity` | first standard participant | browser participant whose page shows the avatar |
 | `sample_rate` | `24000` | PCM rate sent to the page (8000 to 48000) |
@@ -109,23 +109,20 @@ and the MeshLite SDK plays it in sync with the face.
 
 ### Language of the lips
 
-MeshLite computes the lips with one small speech model per language (English, French,
-Mandarin Chinese). Since 0.2.0, at the end of each agent reply `AvatarSession` recognises
-the language of the reply text and, when it changed, tells the page with the RPC
-`meshlite.set_language` (`{"language": "en" | "fr" | "zh-CN"}`). The page (MeshLite web
-SDK 1.11.62 or later) switches the lip model from the next reply on. Short or ambiguous
-replies, and other languages, change nothing; an older page answers "unsupported method",
-which is logged and retried at the next reply.
+The agent can speak any language. Since 0.2.0, at the end of each agent reply `AvatarSession`
+checks the language of the reply text. When it recognises a change, it tells the page with the
+RPC `meshlite.set_language`, and the lips follow from the next reply on (MeshLite web SDK
+1.11.62 or later). When the text is not clear enough, nothing changes. An older page answers
+"unsupported method", which is logged and retried at the next reply.
 
 ```python
 avatar = meshlite.AvatarSession(follow_language=False)   # keep the session language
-await avatar.set_language("en")                          # or force one: "en", "fr", "zh-CN"
+await avatar.set_language("en")                          # or set it yourself
 avatar.language                                          # last language the page accepted
 ```
 
-`meshlite.spoken_language_of(text)` exposes the detection rule (the same as the MeshLite
-managed voice): Chinese when at least 4 ideographs make more than 30 % of the letters,
-otherwise French or English when at least 4 common words lean two to one, else `None`.
+`meshlite.spoken_language_of(text)` exposes the detection rule. It returns `None` when the
+text is not clear enough.
 
 ### Audio format
 
