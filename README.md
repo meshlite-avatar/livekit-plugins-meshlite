@@ -173,7 +173,7 @@ async function sessionTokenFromAgent(room) {
 
 ```html
 <div id="avatar" style="width:340px;height:510px"></div>
-<script src="https://console.meshlite.io/sdk/1.11.52/meshlite.js" crossorigin="anonymous"></script>
+<script src="https://console.meshlite.io/sdk/1.11.74/meshlite.js" crossorigin="anonymous"></script>
 <script type="module">
   import { Room } from "https://cdn.jsdelivr.net/npm/livekit-client@2.23.0/+esm";
 
